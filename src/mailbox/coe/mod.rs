@@ -30,8 +30,103 @@ pub(crate) use headers::{CoeCommand, CoeHeader, CoeService, SdoExpeditedPayload,
 pub use abort_code::CoeAbortCode;
 pub use headers::SubIndex;
 
+#[cfg(test)]
+mod upload_segment_tests {
+    use super::*;
+
+    fn response(length: u8, command: u8) -> SdoSegmented {
+        SdoSegmented::unpack_from_slice(&[length, 0, 0, 0, 0, 3, 0, 0x30, command]).unwrap()
+    }
+
+    #[test]
+    fn assemble_segment_payloads_with_a_padded_last_reply() {
+        let mut destination = [0; 13];
+        let (prefix, remaining) = destination.split_at_mut(2);
+        prefix.copy_from_slice(b"ab");
+        let remaining =
+            copy_upload_segment(remaining, response(11, 0), b"cdefghij", false).unwrap();
+        let remaining =
+            copy_upload_segment(remaining, response(10, 0x19), b"klm\0\0\0\0", true).unwrap();
+
+        assert!(remaining.is_empty());
+        assert_eq!(&destination, b"abcdefghijklm");
+    }
+
+    #[test]
+    fn reject_malformed_segments_without_copying_data() {
+        let mut destination = [0; 8];
+        for (header, data) in [
+            (response(11, 0x11), &b"abcdefgh"[..]),  // Wrong toggle.
+            (response(11, 0x41), &b"abcdefgh"[..]),  // Wrong command.
+            (response(11, 0x01), &b"abcdefg"[..]),   // Truncated frame.
+            (response(12, 0x01), &b"abcdefghi"[..]), // More than was announced.
+            (response(10, 0x01), &b"abcdefg"[..]),   // Last flag before all bytes arrived.
+            (response(11, 0), &b"abcdefgh"[..]),     // Final bytes without the last flag.
+            (response(2, 1), &b""[..]),              // Short mailbox header.
+        ] {
+            assert!(copy_upload_segment(&mut destination, header, data, false).is_err());
+        }
+        assert_eq!(destination, [0; 8]);
+    }
+}
+
 pub struct Coe<'maindevice, S> {
     subdevice: &'maindevice SubDeviceRef<'maindevice, S>,
+}
+
+fn validate_upload_response(headers: &SdoNormal) -> Result<(), Error> {
+    if headers.coe_header.service != CoeService::SdoResponse
+        || headers.sdo_header.command != CoeCommand::Upload
+    {
+        return Err(Error::Internal);
+    }
+    Ok(())
+}
+
+fn copy_upload_segment<'buffer>(
+    remaining: &'buffer mut [u8],
+    headers: SdoSegmented,
+    data: &[u8],
+    toggle: bool,
+) -> Result<&'buffer mut [u8], Error> {
+    const COE_SEGMENT_HEADER_LEN: u16 = 3;
+    const MIN_SEGMENT_DATA_LEN: usize = 7;
+
+    let segment = headers.sdo_header;
+    if headers.coe_header.service != CoeService::SdoResponse
+        || segment.command != CoeCommand::UploadSegmentResponse
+        || segment.toggle != toggle
+    {
+        return Err(Error::Internal);
+    }
+
+    let wire_len = usize::from(
+        headers
+            .header
+            .length
+            .checked_sub(COE_SEGMENT_HEADER_LEN)
+            .ok_or(Error::Internal)?,
+    );
+    if wire_len < MIN_SEGMENT_DATA_LEN {
+        return Err(Error::Internal);
+    }
+    let wire_data = data.get(..wire_len).ok_or(Error::Internal)?;
+    let data_len = match usize::from(segment.segment_data_size) {
+        0 => wire_len,
+        padding if segment.is_last_segment && wire_len == MIN_SEGMENT_DATA_LEN => {
+            wire_len - padding
+        }
+        _ => return Err(Error::Internal),
+    };
+    let (destination, tail) = remaining
+        .split_at_mut_checked(data_len)
+        .ok_or(Error::Internal)?;
+    if destination.is_empty() || segment.is_last_segment != tail.is_empty() {
+        return Err(Error::Internal);
+    }
+
+    destination.copy_from_slice(&wire_data[..data_len]);
+    Ok(tail)
 }
 
 impl<'maindevice, S> Coe<'maindevice, S>
@@ -68,13 +163,20 @@ where
         self.subdevice
             .write(write_mailbox.address)
             .with_len(write_mailbox.len)
-            .send(self.subdevice.maindevice, &request.pack().as_ref())
+            .send_checked(self.subdevice.maindevice, &request.pack().as_ref())
             .await?;
 
         let mut response = self
             .subdevice
             .wait_for_mailbox_response(&read_mailbox)
             .await?;
+        let mailbox = MailboxHeader::unpack_from_slice(&response)?;
+        let declared_end = MailboxHeader::PACKED_LEN + usize::from(mailbox.length);
+        if mailbox.mailbox_type != MailboxType::Coe || declared_end > response.len() {
+            return Err(Error::Internal);
+        }
+        // A received PDU can include unused bytes of the configured mailbox.
+        response.truncate(declared_end);
 
         /// A super generalised version of the various header shapes for responses, extracting only
         /// what we need in this method.
@@ -141,8 +243,19 @@ where
             }))
         } else if headers.command == CoeCommand::Abort {
             // ETG 1000.6 §5.6.2.7.1 Table 40
+            const ABORT_RESPONSE_LEN: usize = HeadersRaw::PACKED_LEN + u32::PACKED_LEN;
+            if !matches!(
+                headers.coe_header.service,
+                CoeService::SdoRequest | CoeService::SdoResponse
+            ) || response.len() != ABORT_RESPONSE_LEN
+            {
+                return Err(Error::Internal);
+            }
             response.trim_front(HeadersRaw::PACKED_LEN);
             let code = CoeAbortCode::unpack_from_slice(&response)?;
+            if u32::from(code) == 0 {
+                return Err(Error::Internal);
+            }
 
             fmt::error!(
                 "Mailbox error for SubDevice {:#06x} (supports complete access: {}): {}",
@@ -158,9 +271,7 @@ where
             }))
         }
         // Validate that the mailbox response is to the request we just sent
-        else if headers.header.mailbox_type != MailboxType::Coe
-            || !request.validate_response(headers.address, headers.sub_index)
-        {
+        else if !request.validate_response(headers.address, headers.sub_index) {
             fmt::error!(
                 "Invalid SDO response. Type: {:?} (expected {:?}), index {}, subindex {}",
                 headers.header.mailbox_type,
@@ -176,7 +287,7 @@ where
         } else {
             let headers = R::unpack_from_slice(&response)?;
 
-            response.trim_front(HeadersRaw::PACKED_LEN);
+            response.trim_front(R::RESPONSE_HEADER_LEN);
 
             Ok((headers, response))
         }
@@ -274,9 +385,13 @@ where
 
         fmt::trace!("CoE download");
 
-        let (_response, _data) = self.mailbox_write_read(request).await?;
-
-        // TODO: Validate reply?
+        let (response, _) = self.mailbox_write_read(request).await?;
+        // A download response uses command 3, which requests an upload segment in the other direction.
+        if response.coe_header.service != CoeService::SdoResponse
+            || response.sdo_header.command != CoeCommand::UploadSegment
+        {
+            return Err(Error::Internal);
+        }
 
         Ok(())
     }
@@ -419,6 +534,7 @@ where
         fmt::trace!("CoE upload {:#06x} {:?}", index, sub_index);
 
         let (headers, response) = self.mailbox_write_read(request).await?;
+        validate_upload_response(&headers)?;
         let data: &[u8] = &response;
 
         // Expedited transfers where the data is 4 bytes or less long, denoted in the SDO header
@@ -449,6 +565,7 @@ where
         fmt::trace!("CoE upload {:#06x} {:?}", index, sub_index);
 
         let (headers, response) = self.mailbox_write_read(request).await?;
+        validate_upload_response(&headers)?;
         let data: &[u8] = &response;
 
         // Expedited transfers where the data is 4 bytes or less long, denoted in the SDO header
@@ -460,64 +577,48 @@ where
         }
         // Data is either a normal upload or a segmented upload
         else {
-            let data_length = headers.header.length.saturating_sub(0x0a);
-
-            let complete_size = u32::unpack_from_slice(data)?;
-            let data = data.get(u32::PACKED_LEN..).ok_or(Error::Internal)?;
+            const NORMAL_UPLOAD_HEADER_LEN: u16 = 10;
+            let initial_len = usize::from(
+                headers
+                    .header
+                    .length
+                    .checked_sub(NORMAL_UPLOAD_HEADER_LEN)
+                    .ok_or(Error::Internal)?,
+            );
+            let complete_size =
+                usize::try_from(u32::unpack_from_slice(data)?).map_err(|_| Error::Internal)?;
+            let initial = data
+                .get(u32::PACKED_LEN..u32::PACKED_LEN + initial_len)
+                .ok_or(Error::Internal)?;
 
             // The provided buffer isn't long enough to contain all mailbox data.
-            if complete_size > buf.len() as u32 {
+            if complete_size > buf.len() {
                 return Err(Error::Mailbox(MailboxError::TooLong {
                     address: headers.sdo_header.index,
                     sub_index: headers.sdo_header.sub_index,
                 }));
             }
 
-            // If it's a normal upload, the response payload is returned in the initial mailbox read
-            if complete_size <= u32::from(data_length) {
-                data.get(0..usize::from(data_length))
-                    .ok_or(Error::Internal)?
-            }
-            // If it's a segmented upload, we must make subsequent requests to load all segment data
-            // from the read mailbox.
-            else {
+            if initial.len() == complete_size {
+                initial
+            } else {
+                let (prefix, mut remaining) = buf[..complete_size]
+                    .split_at_mut_checked(initial.len())
+                    .ok_or(Error::Internal)?;
+                prefix.copy_from_slice(initial);
                 let mut toggle = false;
-                let mut total_len = 0usize;
 
-                loop {
+                while !remaining.is_empty() {
                     let request = SdoSegmented::upload(self.subdevice.mailbox_counter(), toggle);
 
                     fmt::trace!("CoE upload segmented");
 
                     let (headers, data) = self.mailbox_write_read(request).await?;
-
-                    // The spec defines the data length as n-3, so we'll just go with that magic
-                    // number...
-                    let mut chunk_len = usize::from(headers.header.length - 3);
-
-                    // Special case as per spec: Minimum response size is 7 bytes. For smaller
-                    // responses, we must remove the number of unused bytes at the end of the
-                    // response. Extremely weird.
-                    if chunk_len == 7 {
-                        chunk_len -= usize::from(headers.sdo_header.segment_data_size);
-                    }
-
-                    let data = data.get(0..chunk_len).ok_or(Error::Internal)?;
-
-                    buf.get_mut(total_len..(total_len + chunk_len))
-                        .ok_or(Error::Internal)?
-                        .copy_from_slice(data);
-
-                    total_len += chunk_len;
-
-                    if headers.sdo_header.is_last_segment {
-                        break;
-                    }
-
+                    remaining = copy_upload_segment(remaining, headers, &data, toggle)?;
                     toggle = !toggle;
                 }
 
-                buf.get(0..total_len).ok_or(Error::Internal)?
+                &buf[..complete_size]
             }
         };
 

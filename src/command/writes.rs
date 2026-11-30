@@ -95,19 +95,36 @@ impl WrappedWrite {
         maindevice: &'maindevice MainDevice<'maindevice>,
         data: impl EtherCrabWireWrite,
     ) -> Result<(), Error> {
-        if let Some(len) = self.len_override
-            && data.packed_len() > len.into()
-        {
-            return Err(Error::Mailbox(
-                crate::error::MailboxError::ExceedsMailboxLength {
-                    desired_size: data.packed_len(),
-                    mailbox_size: len.into(),
-                },
-            ));
-        }
+        self.validate_mailbox_length(data.packed_len())?;
 
         self.common(maindevice, data, self.len_override).await?;
 
+        Ok(())
+    }
+
+    pub(crate) async fn send_checked<'maindevice>(
+        self,
+        maindevice: &'maindevice MainDevice<'maindevice>,
+        data: impl EtherCrabWireWrite,
+    ) -> Result<(), Error> {
+        self.validate_mailbox_length(data.packed_len())?;
+        self.common(maindevice, data, self.len_override)
+            .await?
+            .maybe_wkc(self.wkc)?;
+        Ok(())
+    }
+
+    fn validate_mailbox_length(&self, data_len: usize) -> Result<(), Error> {
+        if let Some(mailbox_len) = self.len_override
+            && data_len > usize::from(mailbox_len)
+        {
+            return Err(Error::Mailbox(
+                crate::error::MailboxError::ExceedsMailboxLength {
+                    desired_size: data_len,
+                    mailbox_size: usize::from(mailbox_len),
+                },
+            ));
+        }
         Ok(())
     }
 

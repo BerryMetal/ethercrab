@@ -249,6 +249,11 @@ impl ReceivedPdu<'_> {
         let ct = ct.min(self.len());
 
         self.data_start = unsafe { NonNull::new_unchecked(self.data_start.as_ptr().add(ct)) };
+        self.len -= ct;
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
     }
 
     pub fn wkc(self, expected: u16) -> Result<Self, Error> {
@@ -283,5 +288,26 @@ impl Deref for ReceivedPdu<'_> {
         let len = self.len();
 
         unsafe { core::slice::from_raw_parts(self.data_start.as_ptr(), len) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_payload_keeps_only_bytes_within_the_declared_range() {
+        let mut bytes = [0, 1, 2, 3, 4, 5];
+        let mut pdu = ReceivedPdu {
+            data_start: NonNull::new(bytes.as_mut_ptr()).unwrap(),
+            len: bytes.len(),
+            working_counter: 1,
+            _storage: PhantomData,
+        };
+        pdu.truncate(4);
+        pdu.trim_front(1);
+        assert_eq!(&*pdu, &[1, 2, 3]);
+        pdu.trim_front(4);
+        assert!(pdu.is_empty());
     }
 }

@@ -7,6 +7,7 @@ use crate::mailbox::{
     },
 };
 use core::fmt::Display;
+use ethercrab_wire::EtherCrabWireSized;
 
 /// An expedited (data contained within SDO as opposed to sent in subsequent packets) SDO download
 /// request.
@@ -356,6 +357,8 @@ impl core::fmt::Display for ObjectDescriptionListQuery {
 pub trait CoeServiceRequest:
     ethercrab_wire::EtherCrabWireReadWrite + ethercrab_wire::EtherCrabWireWriteSized
 {
+    const RESPONSE_HEADER_LEN: usize = SdoNormal::PACKED_LEN;
+
     fn validate_response(&self, received_index: u16, received_subindex: u8) -> bool;
 }
 
@@ -372,6 +375,8 @@ impl CoeServiceRequest for SdoNormal {
 }
 
 impl CoeServiceRequest for SdoSegmented {
+    const RESPONSE_HEADER_LEN: usize = Self::PACKED_LEN;
+
     // No values to check against, so always valid
     fn validate_response(&self, _received_index: u16, _received_subindex: u8) -> bool {
         true
